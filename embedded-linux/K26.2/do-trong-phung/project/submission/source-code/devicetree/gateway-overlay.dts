@@ -1,0 +1,74 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+    compatible = "brcm,bcm2837";
+
+    fragment@0 {
+        target = <&gpio>;
+        __overlay__ {
+            gateway_button_pins: gateway_button_pins {
+                brcm,pins = <17>;
+                brcm,function = <0>;
+                brcm,pull = <2>;
+            };
+            gateway_led_pins: gateway_led_pins {
+                brcm,pins = <27>;
+                brcm,function = <1>;
+            };
+            gateway_relay_pins: gateway_relay_pins {
+                brcm,pins = <5 6 13 16>;
+                brcm,function = <1 1 1 1>;
+            };
+            gateway_tft_gpio_pins: gateway_tft_gpio_pins {
+                brcm,pins = <24 25>;
+                brcm,function = <1 1>;
+            };
+        };
+    };
+
+    fragment@1 {
+        target = <&spi0>;
+        __overlay__ {
+            status = "okay";
+        };
+    };
+
+    fragment@2 {
+        target = <&spidev0>;
+        __overlay__ {
+            status = "okay";
+            spi-max-frequency = <8000000>;
+        };
+    };
+
+    fragment@3 {
+        target-path = "/";
+        __overlay__ {
+            gateway_button {
+                compatible = "devlinux,gw-button";
+                button-gpios = <&gpio 17 1>;
+                pinctrl-names = "default";
+                pinctrl-0 = <&gateway_button_pins>;
+                status = "okay";
+            };
+            gateway_led {
+                compatible = "devlinux,gw-led";
+                led-gpios = <&gpio 27 0>;
+                pinctrl-names = "default";
+                pinctrl-0 = <&gateway_led_pins>;
+                status = "okay";
+            };
+            gateway_relay {
+                compatible = "devlinux,gw-relay";
+                relay1-gpios = <&gpio 5 0>;
+                relay2-gpios = <&gpio 6 0>;
+                relay3-gpios = <&gpio 13 0>;
+                relay4-gpios = <&gpio 16 0>;
+                pinctrl-names = "default";
+                pinctrl-0 = <&gateway_relay_pins>;
+                status = "okay";
+            };
+        };
+    };
+};
