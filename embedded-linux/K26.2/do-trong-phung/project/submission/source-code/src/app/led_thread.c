@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <unistd.h>
 #include <stdio.h>
+#include <string.h>
+#include <errno.h>
 #include <syslog.h>
 #include "system_state.h"
 #include "gw_led.h"
@@ -18,13 +20,18 @@ void *led_thread(void *arg)
         if (s.wifi_state == WIFI_CONNECTED) mode = LED_ON;
         if (mode != previous) {
             int n = snprintf(value, sizeof(value), "%d", mode);
-            if (write(g_led_fd, value, (size_t)n) < 0)
-                syslog(LOG_ERR, "LED driver write failed");
-            previous = mode;
+            ssize_t written = write(g_led_fd, value, (size_t)n);
+            if (written != n) {
+                syslog(LOG_ERR, "LED driver write failed: %s", strerror(errno));
+                previous = -1;
+            } else {
+                previous = mode;
+            }
         }
         state_heartbeat(LED_THREAD_INDEX);
         usleep(100000);
     }
-    write(g_led_fd, "0", 1);
+    if (write(g_led_fd, "0", 1) != 1)
+        syslog(LOG_WARNING, "Không tắt được LED khi kết thúc");
     return NULL;
 }

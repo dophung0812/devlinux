@@ -122,16 +122,25 @@ int main(void)
         goto cleanup_display;
     }
 
-    if (pthread_create(&thread_id[BTN_THREAD_INDEX], NULL, btn_thread, NULL))
+    i = pthread_create(&thread_id[BTN_THREAD_INDEX], NULL, btn_thread, NULL);
+    if (i != 0) {
+        syslog(LOG_ERR, "Không tạo được luồng nút nhấn: %s", strerror(i));
         goto shutdown;
+    }
     thread_created[BTN_THREAD_INDEX] = true;
 
-    if (pthread_create(&thread_id[WIFI_MANAGER_INDEX], NULL, wifi_manager_thread, NULL))
+    i = pthread_create(&thread_id[WIFI_MANAGER_INDEX], NULL, wifi_manager_thread, NULL);
+    if (i != 0) {
+        syslog(LOG_ERR, "Không tạo được luồng Wi-Fi: %s", strerror(i));
         goto shutdown;
+    }
     thread_created[WIFI_MANAGER_INDEX] = true;
 
-    if (pthread_create(&thread_id[LED_THREAD_INDEX], NULL, led_thread, NULL))
+    i = pthread_create(&thread_id[LED_THREAD_INDEX], NULL, led_thread, NULL);
+    if (i != 0) {
+        syslog(LOG_ERR, "Không tạo được luồng LED: %s", strerror(i));
         goto shutdown;
+    }
     thread_created[LED_THREAD_INDEX] = true;
 
     if (display.display_buffer) {
@@ -139,12 +148,15 @@ int main(void)
                            display_thread, &display) == 0)
             thread_created[DISPLAY_THREAD_INDEX] = true;
         else
-            syslog(LOG_WARNING, "could not create display thread");
+            syslog(LOG_WARNING, "Không tạo được luồng màn hình: %s", strerror(i));
     }
 
-    if (pthread_create(&thread_id[WEBSERVER_THREAD_INDEX], NULL,
-                       webserver_thread, NULL))
+    i = pthread_create(&thread_id[WEBSERVER_THREAD_INDEX], NULL,
+                       webserver_thread, NULL);
+    if (i != 0) {
+        syslog(LOG_ERR, "Không tạo được luồng máy chủ web: %s", strerror(i));
         goto shutdown;
+    }
     thread_created[WEBSERVER_THREAD_INDEX] = true;
 
     while (!g_stop_requested) {

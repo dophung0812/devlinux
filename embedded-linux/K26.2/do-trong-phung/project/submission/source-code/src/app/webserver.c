@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <syslog.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
 #include "system_state.h"
@@ -35,8 +36,14 @@ static void respond(int fd, int code, const char *reason, const char *body)
     int n = snprintf(header, sizeof(header),
         "HTTP/1.1 %d %s\r\nContent-Type: text/html; charset=utf-8\r\n"
         "Content-Length: %zu\r\nConnection: close\r\n\r\n", code, reason, len);
-    send_all(fd, header, (size_t)n);
-    send_all(fd, body, len);
+    if (n < 0 || (size_t)n >= sizeof(header))
+        return;
+    if (send_all(fd, header, (size_t)n) < 0) {
+        syslog(LOG_WARNING, "Gửi phần đầu phản hồi HTTP thất bại");
+        return;
+    }
+    if (send_all(fd, body, len) < 0)
+        syslog(LOG_WARNING, "Gửi nội dung phản hồi HTTP thất bại");
 }
 
 static int hexval(char c)

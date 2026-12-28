@@ -67,14 +67,41 @@ int wifi_config_load(wifi_request_t *cfg)
     return config_valid(cfg) ? 0 : -1;
 }
 
+static int write_full(int fd, const void *buffer, size_t length)
+{
+    const unsigned char *p = buffer;
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = write(fd, p + done, length - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
 int wifi_config_save(const wifi_request_t *cfg)
 {
     struct wifi_config_file f;
+    struct stat st;
     char tmp[] = CONFIG_PATH ".tmp.XXXXXX";
-    int fd, dirfd, ret = -1;
+    int fd = -1, dirfd = -1, ret = -1;
 
-    if (!config_valid(cfg)) return -1;
-    if (mkdir("/etc/devlinux", 0700) < 0 && errno != EEXIST) return -1;
+    if (!config_valid(cfg))
+        return -1;
+
+    if (lstat("/etc/devlinux", &st) < 0) {
+        if (errno != ENOENT || mkdir("/etc/devlinux", 0700) < 0)
+            return -1;
+        if (lstat("/etc/devlinux", &st) < 0)
+            return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return -1;
+    }
 
     memset(&f, 0, sizeof(f));
     f.magic = CONFIG_MAGIC;
@@ -86,25 +113,32 @@ int wifi_config_save(const wifi_request_t *cfg)
                          offsetof(struct wifi_config_file, crc32));
 
     fd = mkstemp(tmp);
-    if (fd < 0) goto out;
-    fchmod(fd, 0600);
-    if (write(fd, &f, sizeof(f)) != sizeof(f) || fsync(fd) < 0) {
-        close(fd);
-        unlink(tmp);
+    if (fd < 0)
         goto out;
-    }
+    if (fchmod(fd, 0600) < 0 || write_full(fd, &f, sizeof(f)) < 0 ||
+        fsync(fd) < 0)
+        goto out;
     if (close(fd) < 0) {
-        unlink(tmp);
+        fd = -1;
         goto out;
     }
-    if (rename(tmp, CONFIG_PATH) < 0) {
-        unlink(tmp);
+    fd = -1;
+
+    if (rename(tmp, CONFIG_PATH) < 0)
         goto out;
-    }
+
     dirfd = open("/etc/devlinux", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dirfd >= 0) { fsync(dirfd); close(dirfd); }
+    if (dirfd < 0 || fsync(dirfd) < 0)
+        goto out;
     ret = 0;
+
 out:
+    if (fd >= 0)
+        close(fd);
+    if (dirfd >= 0)
+        close(dirfd);
+    if (ret < 0)
+        unlink(tmp);
     secure_zero(&f, sizeof(f));
     return ret;
 }

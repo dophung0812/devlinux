@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <syslog.h>
 #include <sys/ioctl.h>
+#include <errno.h>
 #include <linux/spi/spidev.h>
 #include "display.h"
 #include "system_state.h"
@@ -66,6 +67,20 @@ static const unsigned char font5x7[96][5] = {
     ['y'-32] = {0x0c,0x50,0x50,0x50,0x3c}
 };
 
+static int spi_write_full(int fd, const unsigned char *buffer, size_t length)
+{
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = write(fd, buffer + done, length - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
 static int dc(display_context_t *c, int value)
 {
     return gpiod_line_set_value(c->dc_line, value);
@@ -73,14 +88,14 @@ static int dc(display_context_t *c, int value)
 
 static int command(display_context_t *c, unsigned char value)
 {
-    dc(c, 0);
-    return write(c->spi_fd, &value, 1) == 1 ? 0 : -1;
+    if (dc(c, 0) < 0) return -1;
+    return spi_write_full(c->spi_fd, &value, 1);
 }
 
 static int data(display_context_t *c, const unsigned char *p, size_t n)
 {
-    dc(c, 1);
-    return write(c->spi_fd, p, n) == (ssize_t)n ? 0 : -1;
+    if (dc(c, 1) < 0) return -1;
+    return spi_write_full(c->spi_fd, p, n);
 }
 
 static void pixel(unsigned char *buf, int x, int y, unsigned short color)
@@ -116,11 +131,12 @@ static int flush_frame(display_context_t *c)
     if (command(c, 0x2A) || data(c, xaddr, 4) ||
         command(c, 0x2B) || data(c, yaddr, 4) || command(c, 0x2C))
         return -1;
-    dc(c, 1);
+    if (dc(c, 1) < 0) return -1;
     while (off < c->buffer_size) {
         size_t n = c->buffer_size - off;
         if (n > 4096) n = 4096;
-        if (write(c->spi_fd, (unsigned char *)c->display_buffer + off, n) != (ssize_t)n)
+        if (spi_write_full(c->spi_fd,
+                           (unsigned char *)c->display_buffer + off, n) < 0)
             return -1;
         off += n;
     }

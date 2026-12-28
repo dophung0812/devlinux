@@ -6,7 +6,7 @@ Wants=network.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/gateway_app
-Restart=on-failure
+Restart=always
 RestartSec=3
 TimeoutStopSec=15
 KillSignal=SIGTERM

@@ -49,8 +49,14 @@ static long relay_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     if (cmd == GW_RELAY_IOC_SET) {
         if (data.state > GW_RELAY_ON)
             ret = -EINVAL;
-        else
+        else {
             gpiod_set_value_cansleep(d->gpio[data.id - 1], data.state);
+            value = gpiod_get_value_cansleep(d->gpio[data.id - 1]);
+            if (value < 0)
+                ret = value;
+            else if (value != data.state)
+                ret = -EIO;
+        }
     } else {
         value = gpiod_get_value_cansleep(d->gpio[data.id - 1]);
         if (value < 0)
