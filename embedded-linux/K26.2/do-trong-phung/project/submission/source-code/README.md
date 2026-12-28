@@ -11,6 +11,9 @@ wpa_supplicant, hostapd, dnsmasq and a DHCP client (`udhcpc` is used below).
 
 ```sh
 make -C src
+
+# Kiểm thử parser HTTP và các trường hợp đầu vào lỗi
+make -C src test-http
 ```
 
 Build kernel modules against the exact target kernel:
@@ -64,8 +67,9 @@ compatibility: this code uses libgpiod 1.x.
 
 ## Các điểm đã chỉnh sửa theo vòng đánh giá P1
 
-1. Luồng nút nhấn chỉ ghép cặp PRESS rồi RELEASE; bỏ cạnh lặp/sai thứ tự.
-   Chỉ yêu cầu Soft AP khi thời gian nhấn nằm trong khoảng 5–60 giây.
+1. Kernel button driver debounce cạnh GPIO và dùng `delayed_work` để xác nhận
+   giữ nút đủ 5 giây; phát `GW_BTN_EVENT_LONG_PRESS` đúng một lần. Userspace
+   không tự tính delta PRESS/RELEASE nữa.
 2. Lưu cấu hình Wi-Fi dùng `lstat()` để xác nhận `/etc/devlinux` là thư mục,
    ghi đủ dữ liệu, kiểm tra `fchmod()`, `fsync()` và `rename()`, sau đó đồng bộ
    thư mục cha.
@@ -105,3 +109,10 @@ Xem nhật ký dịch vụ:
 sudo journalctl -u devlinux-gateway.service -b
 sudo journalctl -u devlinux-gateway.service -f
 ```
+
+## Đối chiếu vòng review mới nhất
+
+Xem `DESIGN-final-82.md` (đã đồng bộ cơ chế P1-M1), `docs/review_response.md`
+và `docs/test_report.md`. Các ca kiểm thử phần cứng vẫn để NOT RUN cho tới khi
+được chạy trên Raspberry Pi thực tế; không dùng kết quả kiểm tra cú pháp thay
+cho xác nhận hoạt động phần cứng.

@@ -51,13 +51,15 @@ Hệ thống được thiết kế theo mô hình **single-process multi-thread*
 ```text
 1. BUTTON -> SOFT AP
 
-GPIO17 IRQ
+GPIO17 IRQ hai cạnh
     |
-/dev/gw_btn
+Kernel button driver + debounce 20ms
+    |
+Delayed work kiểm tra giữ nút >= 5 giây
+    |
+/dev/gw_btn: GW_BTN_EVENT_LONG_PRESS
     |
 btn_thread
-    |
-Đo thời gian nhấn bằng monotonic timestamp
     |
 softap_requested = true
     |
@@ -235,7 +237,7 @@ Các buffer chứa password phải được xóa sau khi xử lý xong. Không g
 
 | Thread | Dữ liệu đọc | Dữ liệu ghi |
 |---|---|---|
-| `btn_thread` | `running` | `softap_requested` |
+| `btn_thread` | `running` | `softap_requested` sau event LONG_PRESS từ kernel |
 | `wifi_manager_thread` | `softap_requested`, `wifi_config_pending`, `request_wifi`, `running` | `wifi_state`, `ssid`, `ip`, `ap_ssid` |
 | `led_thread` | `wifi_state`, `running` | `last_progress` |
 | `display_thread` | `wifi_state`, `ssid`, `ip`, `ap_ssid`, `relay_state`, `running` | `last_progress`, `display_fault` |
@@ -399,7 +401,7 @@ Cấu hình `BLK_ENABLED` được xác định theo module TFT thực tế:
 
 ### 4.1. Button Driver — `/dev/gw_btn` (P1-M1)
 
-**Chức năng:** Phát hiện thao tác nhấn giữ nút ít nhất 5 giây để chuyển gateway sang Soft AP.
+**Chức năng:** Phát hiện thao tác nhấn giữ nút ít nhất 5 giây ngay trong kernel driver. Userspace chỉ nhận sự kiện đã được xác nhận và gửi yêu cầu chuyển Soft AP.
 
 **Phần cứng:**
 
@@ -409,50 +411,57 @@ Cấu hình `BLK_ENABLED` được xác định theo module TFT thực tế:
 
 **Cơ chế hoạt động:**
 
-- Driver đăng ký interrupt theo cả hai cạnh.
-- Cạnh xuống: bắt đầu nhấn.
-- Cạnh lên: kết thúc nhấn.
-- Interrupt handler chỉ ghi nhận event và đánh thức wait queue.
-- Không thực hiện xử lý nặng hoặc sleep trong interrupt handler.
-- Userspace `btn_thread` tính thời gian giữ nút bằng timestamp monotonic từ hai event.
+- Driver đăng ký threaded interrupt theo cả hai cạnh rising/falling.
+- Cạnh nhấn hợp lệ: ghi timestamp monotonic, đánh dấu đang nhấn và lên lịch `delayed_work` với thời hạn 5 giây.
+- Cạnh thả hợp lệ: xóa trạng thái đang nhấn và hủy lịch delayed work không đồng bộ. Callback vẫn kiểm tra lại trạng thái dưới `spinlock` trước khi phát sự kiện nên không phát nhầm khi nút đã được thả.
+- Khi hết 5 giây, callback kiểm tra nút vẫn đang nhấn, chưa phát sự kiện trước đó và không ở trạng thái remove; nếu thỏa mãn, phát đúng một `GW_BTN_EVENT_LONG_PRESS`.
+- Interrupt handler không thực hiện xử lý nặng hoặc sleep. Việc đọc GPIO có thể sleep nằm trong threaded IRQ; việc xác nhận thời gian nằm trong workqueue.
+- `spinlock_t state_lock` bảo vệ `last_ns`, `last_level`, `press_ns`, `pressed`, `long_press_sent` và `removing`. FIFO có spinlock riêng để tách biệt đồng bộ trạng thái và đồng bộ hàng đợi.
+- Debounce 20ms: event có timestamp lùi hoặc cách event hợp lệ trước dưới 20ms bị loại bỏ; event bị loại không cập nhật mốc hợp lệ.
+- Hàng đợi event có giới hạn. Khi đầy, driver ghi cảnh báo giới hạn tần suất và bỏ event mới, không ghi tràn bộ nhớ.
+- Khi remove, driver đánh dấu `removing`, giải phóng IRQ, gọi `cancel_delayed_work_sync()` và đánh thức tiến trình đang chờ trước khi tài nguyên GPIO được giải phóng.
 
 **Các thao tác:**
 
 - `open()`: mở character device.
-- `read()`: trả về event gồm mức GPIO, loại cạnh và timestamp monotonic.
+- `read()`: trả về event gồm loại sự kiện, mức GPIO và timestamp monotonic. `read()` hỗ trợ `O_NONBLOCK`, trả `-EAGAIN` khi chưa có event; trả 0 khi thiết bị đang remove.
+- `poll()`: báo `POLLIN` khi có event; báo `POLLHUP/POLLERR` khi thiết bị đang remove.
 - `write()`: không sử dụng.
-- `ioctl()`: không bắt buộc trong phiên bản thiết kế này.
+- `ioctl()`: không bắt buộc trong phiên bản này.
 
-**Pseudocode userspace:**
+**ABI event:**
+
+- `GW_BTN_EVENT_PRESS = 1`: cạnh nhấn hợp lệ.
+- `GW_BTN_EVENT_RELEASE = 2`: cạnh thả hợp lệ.
+- `GW_BTN_EVENT_LONG_PRESS = 3`: kernel xác nhận đã giữ nút ít nhất 5 giây.
+
+**Pseudocode kernel:**
 
 ```c
-if (event.type == GPIO_FALLING_EDGE) {
-    press_time = event.timestamp;
+if (valid_press_edge) {
+    pressed = true;
+    press_ns = ktime_get_ns();
+    long_press_sent = false;
+    schedule_delayed_work(&long_press_work, msecs_to_jiffies(5000));
 }
 
-if (event.type == GPIO_RISING_EDGE) {
-    release_time = event.timestamp;
+if (valid_release_edge) {
+    pressed = false;
+    cancel_delayed_work(&long_press_work);
+}
 
-    if (release_time - press_time >= 5 seconds) {
-        pthread_mutex_lock(&state_mutex);
-
-        state.softap_requested = true;
-
-        pthread_cond_signal(&state_cond);
-
-        pthread_mutex_unlock(&state_mutex);
-    }
+/* delayed_work callback */
+if (pressed && !long_press_sent && !removing) {
+    long_press_sent = true;
+    enqueue_event(GW_BTN_EVENT_LONG_PRESS);
 }
 ```
 
-**Debounce:**
+**Userspace `btn_thread`:**
 
-- Driver lưu timestamp monotonic của cạnh hợp lệ gần nhất và cờ `have_last_event`; event đầu tiên luôn được chấp nhận để khởi tạo mốc.
-- Với event tiếp theo, tính `delta = event.timestamp - last_accepted_timestamp`.
-- Nếu `delta < 20ms`, loại bỏ event này và không cập nhật timestamp hợp lệ.
-- Nếu `delta >= 20ms`, chấp nhận event, cập nhật `last_accepted_timestamp` và chuyển event xuống userspace.
-- `btn_thread` chỉ ghép cặp FALLING/RISING đã qua debounce; chỉ tính thời gian khi đã có cạnh FALLING hợp lệ tương ứng. Event sai thứ tự hoặc thiếu cặp bị bỏ qua, không tạo yêu cầu Soft AP.
-- Không sử dụng polling hoặc sleep để đo thời gian giữ; timestamp của cạnh nhấn hợp lệ được giữ nguyên.
+- Không tự đo khoảng thời gian giữa PRESS và RELEASE.
+- Chỉ nhận `GW_BTN_EVENT_LONG_PRESS`, sau đó đặt `softap_requested = true` dưới `state_mutex` và phát `state_cond`.
+- Bỏ qua PRESS/RELEASE thông thường; không phát yêu cầu lặp cho một lần nhấn giữ.
 
 ### 4.2. LED Driver — `/dev/gw_led` (P1-M2)
 
@@ -652,12 +661,13 @@ LED và màn hình được cập nhật theo trạng thái thực tế:
 
 Khi người dùng giữ nút ít nhất 5 giây:
 
-1. GPIO17 phát sinh interrupt.
-2. Driver `/dev/gw_btn` ghi nhận cạnh nhấn và cạnh thả.
-3. `btn_thread` tính thời gian giữ bằng monotonic timestamp.
-4. Nếu thời gian giữ ≥5 giây, đặt `softap_requested = true`.
-5. Gửi tín hiệu qua `state_cond`.
-6. `wifi_manager_thread` thức dậy và xử lý yêu cầu.
+1. GPIO17 phát sinh interrupt theo cạnh.
+2. Kernel driver debounce 20ms và ghi nhận cạnh nhấn hợp lệ.
+3. Kernel lên lịch `delayed_work` 5 giây; callback xác nhận nút vẫn đang nhấn dưới `spinlock`.
+4. Nếu vẫn nhấn đủ 5 giây, driver phát `GW_BTN_EVENT_LONG_PRESS` đúng một lần qua `/dev/gw_btn`.
+5. `btn_thread` nhận event đã xác nhận, đặt `softap_requested = true` dưới `state_mutex`.
+6. Gửi tín hiệu qua `state_cond`.
+7. `wifi_manager_thread` thức dậy và xử lý yêu cầu.
 7. Dừng `wpa_supplicant@wlan0`.
 8. Xác nhận service đã dừng.
 9. Xóa cấu hình IP Station cũ nếu cần.
@@ -1441,7 +1451,7 @@ int main(void)
 
 | Requirement ID | Mô tả ngắn | Đề cập ở mục | Ghi chú |
 |---|---|---|---|
-| P1-M1 | Driver nút nhấn, GPIO interrupt, giữ ≥5s | 2, 3, 4.1, 5.2 | GPIO17 IRQ hai cạnh; userspace đo thời gian bằng monotonic timestamp; debounce 20ms |
+| P1-M1 | Driver nút nhấn, GPIO interrupt, giữ ≥5s | 2, 3, 4.1, 5.2 | GPIO17 IRQ hai cạnh; kernel delayed_work xác nhận giữ >=5s; spinlock bảo vệ trạng thái; debounce 20ms |
 | P1-M2 | Driver LED 3 trạng thái | 2, 3, 4.2, 5.1 | OFF / ON / BLINK 500ms; timer/workqueue |
 | P1-M3 | Driver 4 relay | 2, 3, 4.3, 6.5 | GPIO5/6/13/16; ioctl điều khiển độc lập; kiểm tra ID |
 | P1-M4 | Chuyển đổi Soft AP ↔ Station | 1, 2, 5.1–5.5 | Wi-Fi manager quản lý hostapd, dnsmasq, wpa_supplicant; timeout và fallback |

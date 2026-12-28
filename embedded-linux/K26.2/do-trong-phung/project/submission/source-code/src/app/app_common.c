@@ -38,6 +38,12 @@ void state_set_wifi(wifi_state_t state)
 {
     pthread_mutex_lock(&g_state_mutex);
     g_state.wifi_state = state;
+    if (state != WIFI_CONNECTED) {
+        g_state.ssid[0] = '\0';
+        g_state.ip[0] = '\0';
+    }
+    if (state == WIFI_CONNECTING || state == WIFI_DISCONNECTED)
+        g_state.ap_ssid[0] = '\0';
     clock_gettime(CLOCK_MONOTONIC, &g_state.last_progress[WIFI_MANAGER_INDEX]);
     pthread_mutex_unlock(&g_state_mutex);
 }

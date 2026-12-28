@@ -163,8 +163,12 @@ int display_init(display_context_t *c)
         ioctl(c->spi_fd, SPI_IOC_WR_BITS_PER_WORD, &bits) < 0 ||
         ioctl(c->spi_fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0)
         goto fail;
-    gpiod_line_set_value(c->reset_line, 0); usleep(20000);
-    gpiod_line_set_value(c->reset_line, 1); usleep(120000);
+    if (gpiod_line_set_value(c->reset_line, 0) < 0)
+        goto fail;
+    usleep(20000);
+    if (gpiod_line_set_value(c->reset_line, 1) < 0)
+        goto fail;
+    usleep(120000);
     if (command(c, 0x01) < 0) goto fail;
     usleep(150000);
     if (command(c, 0x11) < 0) goto fail;

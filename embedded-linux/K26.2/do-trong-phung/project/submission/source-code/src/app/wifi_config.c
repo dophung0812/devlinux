@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include "wifi_manager.h"
 
 #define CONFIG_PATH "/etc/devlinux/wifi.conf"
@@ -38,20 +39,70 @@ static uint32_t crc32_calc(const unsigned char *p, size_t n)
 
 static int config_valid(const wifi_request_t *c)
 {
-    return strnlen(c->ssid, sizeof(c->ssid)) > 0 &&
-           strnlen(c->ssid, sizeof(c->ssid)) <= 32 &&
-           strnlen(c->password, sizeof(c->password)) <= 64;
+    size_t i, ssid_len, password_len;
+    if (!c)
+        return 0;
+    ssid_len = strnlen(c->ssid, sizeof(c->ssid));
+    password_len = strnlen(c->password, sizeof(c->password));
+    if (ssid_len == 0 || ssid_len > 32 || password_len > 64)
+        return 0;
+    for (i = 0; i < ssid_len; i++)
+        if ((unsigned char)c->ssid[i] < 0x20 ||
+            (unsigned char)c->ssid[i] == 0x7f)
+            return 0;
+    for (i = 0; i < password_len; i++)
+        if ((unsigned char)c->password[i] < 0x20 ||
+            (unsigned char)c->password[i] == 0x7f)
+            return 0;
+    if (password_len == 0)
+        return 1;
+    if (password_len >= 8 && password_len <= 63)
+        return 1;
+    if (password_len == 64) {
+        for (i = 0; i < password_len; i++)
+            if (!isxdigit((unsigned char)c->password[i]))
+                return 0;
+        return 1;
+    }
+    return 0;
 }
 
 int wifi_config_load(wifi_request_t *cfg)
 {
     struct wifi_config_file f;
-    int fd = open(CONFIG_PATH, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    int fd;
+    size_t done = 0;
     ssize_t n;
-    if (fd < 0) return -1;
-    n = read(fd, &f, sizeof(f));
+    unsigned char extra;
+
+    if (!cfg)
+        return -1;
+    memset(cfg, 0, sizeof(*cfg));
+    fd = open(CONFIG_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+        (st.st_mode & 077) != 0 || st.st_size != (off_t)sizeof(f)) {
+        close(fd);
+        return -1;
+    }
+    while (done < sizeof(f)) {
+        n = read(fd, (unsigned char *)&f + done, sizeof(f) - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        done += (size_t)n;
+    }
+    if (done != sizeof(f)) {
+        close(fd);
+        secure_zero(&f, sizeof(f));
+        return -1;
+    }
+    do { n = read(fd, &extra, 1); } while (n < 0 && errno == EINTR);
     close(fd);
-    if (n != sizeof(f) || f.magic != CONFIG_MAGIC ||
+    if (n != 0 || f.magic != CONFIG_MAGIC ||
         f.version != CONFIG_VERSION ||
         f.data_len != sizeof(f.ssid) + sizeof(f.password) ||
         f.ssid[32] != '\0' || f.password[64] != '\0' ||
@@ -64,7 +115,11 @@ int wifi_config_load(wifi_request_t *cfg)
     memcpy(cfg->ssid, f.ssid, sizeof(cfg->ssid));
     memcpy(cfg->password, f.password, sizeof(cfg->password));
     secure_zero(&f, sizeof(f));
-    return config_valid(cfg) ? 0 : -1;
+    if (!config_valid(cfg)) {
+        secure_zero(cfg, sizeof(*cfg));
+        return -1;
+    }
+    return 0;
 }
 
 static int write_full(int fd, const void *buffer, size_t length)
@@ -91,9 +146,21 @@ int wifi_config_save(const wifi_request_t *cfg)
 
     if (!config_valid(cfg))
         return -1;
+    {
+        wifi_request_t current = {0};
+        if (wifi_config_load(&current) == 0 &&
+            !strcmp(current.ssid, cfg->ssid) &&
+            !strcmp(current.password, cfg->password)) {
+            secure_zero(&current, sizeof(current));
+            return 0;
+        }
+        secure_zero(&current, sizeof(current));
+    }
 
     if (lstat("/etc/devlinux", &st) < 0) {
-        if (errno != ENOENT || mkdir("/etc/devlinux", 0700) < 0)
+        if (errno != ENOENT)
+            return -1;
+        if (mkdir("/etc/devlinux", 0700) < 0 && errno != EEXIST)
             return -1;
         if (lstat("/etc/devlinux", &st) < 0)
             return -1;

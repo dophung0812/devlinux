@@ -76,18 +76,31 @@ int main(void)
     display_context_t display = {.spi_fd = -1};
     struct timespec now;
     int i, result = EXIT_FAILURE;
+    bool cond_initialized = false;
 
     openlog("devlinux-gateway", LOG_PID | LOG_NDELAY, LOG_DAEMON);
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = signal_handler;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL);
+    if (sigaction(SIGTERM, &sa, NULL) < 0 || sigaction(SIGINT, &sa, NULL) < 0) {
+        syslog(LOG_ERR, "Không cài được signal handler: %s", strerror(errno));
+        goto cleanup;
+    }
 
-    pthread_condattr_init(&cond_attr);
-    pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
-    pthread_cond_init(&g_state_cond, &cond_attr);
+    i = pthread_condattr_init(&cond_attr);
+    if (i != 0) {
+        syslog(LOG_ERR, "Không khởi tạo được thuộc tính condition variable: %s", strerror(i));
+        goto cleanup;
+    }
+    i = pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
+    if (i == 0)
+        i = pthread_cond_init(&g_state_cond, &cond_attr);
     pthread_condattr_destroy(&cond_attr);
+    if (i != 0) {
+        syslog(LOG_ERR, "Không khởi tạo được condition variable: %s", strerror(i));
+        goto cleanup;
+    }
+    cond_initialized = true;
 
     memset(&g_state, 0, sizeof(g_state));
     g_state.running = true;
@@ -105,8 +118,10 @@ int main(void)
 
     for (i = 1; i <= 4; i++) {
         struct relay_ioctl_data d = {.id = (unsigned int)i, .state = GW_RELAY_OFF};
-        if (ioctl(g_relay_fd, GW_RELAY_IOC_SET, &d) < 0)
-            syslog(LOG_ERR, "could not initialize relay %d to OFF", i);
+        if (ioctl(g_relay_fd, GW_RELAY_IOC_SET, &d) < 0) {
+            syslog(LOG_ERR, "Không thể đưa relay %d về OFF: %s", i, strerror(errno));
+            goto cleanup;
+        }
     }
 
     if (display_init(&display) < 0) {
@@ -144,11 +159,16 @@ int main(void)
     thread_created[LED_THREAD_INDEX] = true;
 
     if (display.display_buffer) {
-        if (pthread_create(&thread_id[DISPLAY_THREAD_INDEX], NULL,
-                           display_thread, &display) == 0)
+        i = pthread_create(&thread_id[DISPLAY_THREAD_INDEX], NULL,
+                           display_thread, &display);
+        if (i == 0)
             thread_created[DISPLAY_THREAD_INDEX] = true;
-        else
+        else {
+            pthread_mutex_lock(&g_state_mutex);
+            g_state.display_fault = true;
+            pthread_mutex_unlock(&g_state_mutex);
             syslog(LOG_WARNING, "Không tạo được luồng màn hình: %s", strerror(i));
+        }
     }
 
     i = pthread_create(&thread_id[WEBSERVER_THREAD_INDEX], NULL,
@@ -171,9 +191,13 @@ int main(void)
 
 shutdown:
     request_shutdown();
-    for (i = 0; i < WORKER_COUNT; i++)
-        if (thread_created[i])
-            pthread_join(thread_id[i], NULL);
+    for (i = 0; i < WORKER_COUNT; i++) {
+        if (thread_created[i]) {
+            int join_ret = pthread_join(thread_id[i], NULL);
+            if (join_ret != 0)
+                syslog(LOG_ERR, "Không join được worker %d: %s", i, strerror(join_ret));
+        }
+    }
 
 cleanup_display:
     display_deinit(&display);
@@ -182,7 +206,8 @@ cleanup:
     if (g_btn_fd >= 0) close(g_btn_fd);
     if (g_led_fd >= 0) close(g_led_fd);
     if (g_relay_fd >= 0) close(g_relay_fd);
-    pthread_cond_destroy(&g_state_cond);
+    if (cond_initialized)
+        pthread_cond_destroy(&g_state_cond);
     closelog();
     return result;
 }
